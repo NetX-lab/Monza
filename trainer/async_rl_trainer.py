@@ -3456,6 +3456,8 @@ class AsyncRLTrainer:
                 from RL_Framework.infra.elastic.held_group_protocol import HeldGroupChannel
 
                 task_data["claim_groups"] = True
+                if getattr(self.train_engine, "grouped_forward_anchor", False):
+                    task_data["grouped_forward_anchor"] = True
                 channels[worker_id] = HeldGroupChannel(task_path, task_data)
             registered = False
             try:

@@ -48,6 +48,7 @@ def create_train_engine(config: AsyncRLConfig) -> TrainEngine:
         return engine_type(
             model_path=config.model_path,
             grpo_objective=getattr(config, "grpo_objective", "legacy"),
+            grouped_forward_anchor=getattr(config, "megatron_grouped_forward_anchor", False),
             learning_rate=config.learning_rate,
             kl_coef=config.kl_coef,
             clip_epsilon=config.clip_epsilon,
