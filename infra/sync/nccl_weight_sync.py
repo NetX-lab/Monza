@@ -10,6 +10,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from itertools import islice
 from datetime import timedelta
 from contextlib import nullcontext
 from typing import Callable, Iterable, Iterator
@@ -22,6 +23,7 @@ _COMMUNICATOR_CACHE_LOCK = threading.Lock()
 _BASE_STORE_CACHE: dict[tuple[str, int, bool], object] = {}
 _BASE_STORE_CACHE_LOCK = threading.Lock()
 _PIPELINE_DEPTH = 2
+MAX_METADATA_BATCH = 64
 # vLLM constructs datetime.timedelta(seconds=store_timeout), so None/inf and
 # timedelta.max are unsafe. A century represents the application's unbounded
 # wait while staying below signed int64 even after conversion to nanoseconds.
@@ -268,6 +270,40 @@ def _wait_for_event(event, device: str | int) -> None:
     consumer_stream.wait_event(event)
 
 
+def _descriptor(name, tensor, chunk_bytes):
+    return {
+        "done": False,
+        "name": str(name),
+        "shape": list(tensor.shape),
+        "dtype": _dtype_name(tensor.dtype),
+        "chunk_numel": max(1, int(chunk_bytes) // tensor.element_size()),
+    }
+
+
+def _announce_batches(weights, size, comm, src, chunk_bytes):
+    # Only opt in for stable, already-materialized inputs. Never concatenate
+    # tensors or change the number/order of device broadcasts.
+    items = iter(weights)
+    while batch := list(islice(items, size)):
+        descriptors = [_descriptor(k, t, chunk_bytes) for k, t in batch]
+        comm.group.broadcast_obj({"tensors": descriptors}, src=src)
+        yield from batch
+
+
+def _descriptors(comm, src):
+    while True:
+        frame = comm.group.broadcast_obj(None, src=src)
+        if frame.get("done", False):
+            return
+        if "tensors" not in frame:
+            yield frame
+        else:
+            batch = frame["tensors"]
+            if not isinstance(batch, list) or not 1 <= len(batch) <= MAX_METADATA_BATCH:
+                raise ValueError("Invalid NCCL tensor metadata batch")
+            yield from batch
+
+
 def send_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
     spec: NcclReloadSpec,
@@ -276,8 +312,11 @@ def send_weights(
     keepalive: list[object] | None = None,
     src: int = 0,
     communicator=None,
+    metadata_batch_size: int = 1,
 ) -> int:
-    """Broadcast a named tensor stream, optionally on an already installed communicator."""
+    """Broadcast tensors in order. Batching requires a compatible receiver and stable inputs."""
+    if type(metadata_batch_size) is not int or not 1 <= metadata_batch_size <= MAX_METADATA_BATCH:
+        raise ValueError("Invalid NCCL tensor metadata batch size")
     if spec.rank != src:
         raise ValueError(f"send_weights must run with rank={src}")
     comm = communicator if communicator is not None else _communicator(spec)
@@ -294,6 +333,8 @@ def send_weights(
             event.synchronize()
 
     count = 0
+    if metadata_batch_size > 1:
+        weights = _announce_batches(weights, metadata_batch_size, comm, src, spec.chunk_bytes)
     for name, tensor in weights:
         if tensor.device.type != "cuda":
             tensor = tensor.to(device=spec.device, non_blocking=True)
@@ -302,14 +343,8 @@ def send_weights(
             # Export and nonblocking copies run on the producer stream.
             stream.wait_stream(torch.cuda.current_stream(device=torch.device(spec.device)))
         chunk_numel = max(1, int(spec.chunk_bytes) // tensor.element_size())
-        metadata = {
-            "done": False,
-            "name": str(name),
-            "shape": list(tensor.shape),
-            "dtype": _dtype_name(tensor.dtype),
-            "chunk_numel": chunk_numel,
-        }
-        comm.group.broadcast_obj(metadata, src=src)
+        if metadata_batch_size == 1:
+            comm.group.broadcast_obj(_descriptor(name, tensor, spec.chunk_bytes), src=src)
         flat = tensor.view(-1)
         for start in range(0, flat.numel(), chunk_numel):
             chunk = flat[start : start + chunk_numel]
@@ -346,10 +381,7 @@ def receive_weights(spec: NcclReloadSpec, *, src: int = 0, communicator=None) ->
     """Yield tensors in sender order, ready for use on the consumer CUDA stream."""
     comm = communicator if communicator is not None else _communicator(spec)
     stream = _cuda_stream(spec.device)
-    while True:
-        metadata = comm.group.broadcast_obj(None, src=src)
-        if metadata.get("done", False):
-            return
+    for metadata in _descriptors(comm, src):
         shape = tuple(int(value) for value in metadata["shape"])
         tensor = torch.empty(
             shape,
