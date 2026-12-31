@@ -117,6 +117,34 @@ use InfiniBand. Two rollout instances increase fan-out traffic, but avoid all
 model checkpoint I/O. The refresh log reports bytes and elapsed seconds for
 effective-bandwidth and congestion monitoring.
 
+## Native Hybrid tensor metadata
+
+Set `MONZA_NATIVE_METADATA_BATCH=32` in the Core process to describe up to
+32 consecutive tensors in a single CPU message. Values from 1 through 64 are
+supported. The default is 1. A worker that omits the capability uses the
+original framing. The installed weight header selects the same batch size for
+the reverse gradient transfer on that lane.
+
+This option is for materialized weight shards and gradient buffers. Tensor
+order, device broadcasts, chunk size, producer and consumer stream fences,
+and the final acknowledgement are unchanged. A larger batch can delay the
+first send. Keep the default for lazy generators or buffers that are reused
+between yields. Streaming exports to vLLM keep their existing framing.
+
+To compare metadata overhead across two GPUs, run the following command
+from the project root with the project importable as `RL_Framework`.
+
+```bash
+torchrun --standalone --nproc-per-node=2 scripts/bench_native_metadata.py
+```
+
+Use one process per host to measure an inter-node link. The benchmark
+interleaves batch sizes 1, 8, 32 and 64 in both directions. It measures the
+slower rank through CUDA synchronization and compares every received byte
+outside the timed region. Exclude the warm-up records with `rep=-1` when
+reporting latency. The synthetic dense profile requires memory for two
+copies of a roughly 4 GB shard on the receiver, plus verification scratch.
+
 ## Verification
 
 Run the focused CPU-friendly tests before submitting a cluster job:

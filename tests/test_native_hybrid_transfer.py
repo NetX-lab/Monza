@@ -37,7 +37,8 @@ def _manifest(tmp_path, source):
 
 
 @pytest.mark.parametrize("resident", [False, True])
-def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, monkeypatch, resident):
+@pytest.mark.parametrize("size", [1, 32])
+def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, monkeypatch, resident, size):
     """Use the real receiver-owned stores and transport framing on a CPU lane."""
     import pickle
     import socket
@@ -78,7 +79,8 @@ def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, m
     monkeypatch.setattr(transport, '_communicator', communicator)
     monkeypatch.setattr(socket, 'gethostbyname', lambda host: '127.0.0.1')
     monkeypatch.setenv('MONZA_HYBRID_RUN_ID', 'run')
-    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
+    monkeypatch.setenv("MONZA_NATIVE_METADATA_BATCH", str(size))
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')  # CPU lane uses LOCAL_RANK for the request.
     monkeypatch.setenv('LOCAL_RANK', '0')
     monkeypatch.setenv('SLURMD_NODENAME', 'worker')
 
@@ -91,6 +93,15 @@ def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, m
         config=SimpleNamespace(global_resource_planner=SimpleNamespace(elastic_hybrid_join_timeout_s=5)))
     if resident:
         target._native_runtime_id = 'first'
+    # Report receiver startup errors directly. Do not charge TCPStore startup
+    # or the first filesystem write to the sender's lane-discovery timeout.
+    write_record = native_nccl.write_record
+
+    def publish(path, record):
+        write_record(path, record)
+        published.set()
+
+    monkeypatch.setattr(native_nccl, "write_record", publish)
     previous_session = None
     with ThreadPoolExecutor(max_workers=1) as receiver:
         for revision, owner, generation in [(0, 'first', 1), (1, 'first', 1), (2, 'second', 2)]:
@@ -106,11 +117,18 @@ def test_native_nccl_installs_captured_shard_and_reuses_same_process(tmp_path, m
             with torch.no_grad():
                 source.model[0].weight.fill_(77)
             meta.snapshot_path, meta.launch_owner, meta.generation = str(manifest), owner, generation
+            published = threading.Event()
             future = receiver.submit(target.load_elastic_state_snapshot, manifest,
                                      target_core_id='dp1', replica_rank=0)
-            request = native_nccl._pending_target(executor, 'hybrid', wait=True)
+            future.add_done_callback(lambda _, event=published: event.set())
+            assert published.wait(30), (revision, owner, generation)
+            if future.done():
+                future.result()
+            request = native_nccl._pending_target(executor, 'hybrid', wait=True, handle=future)
+            assert request is not None
             native_nccl.send_lane(source, request)
             receipt = future.result(timeout=5)
+            assert target._native_metadata_batch == size
             assert receipt['snapshot_id'] == state['snapshot_id']
             assert receipt['source_uri'] == state['lanes']['dp1']['0'] != state['lanes']['dp0']['0']
             assert receipt['target_core_id'] == 'dp1'
@@ -218,3 +236,39 @@ def test_missing_core_snapshot_lane_aborts_independent_install(monkeypatch):
     assert send.ready()
     with pytest.raises(RuntimeError, match="sent model lanes .*expected"):
         send(wait=False)
+
+
+def test_native_batch_negotiation(monkeypatch):
+    from RL_Framework.infra.elastic.native_nccl import _metadata_batch
+
+    monkeypatch.delenv("MONZA_NATIVE_METADATA_BATCH", raising=False)
+    assert _metadata_batch({"max_metadata_batch": 64}) == 1
+    monkeypatch.setenv("MONZA_NATIVE_METADATA_BATCH", "32")
+    assert _metadata_batch({}) == 1
+    assert _metadata_batch({"max_metadata_batch": 16}) == 16
+    monkeypatch.setenv("MONZA_NATIVE_METADATA_BATCH", "0")
+    with pytest.raises(ValueError, match="MONZA_NATIVE_METADATA_BATCH"):
+        _metadata_batch({"max_metadata_batch": 64})
+
+
+@pytest.mark.parametrize("bad", [False, True, 0, -1, 1.5, "16", None])
+def test_invalid_peer_batch_fails_before_connection(bad, monkeypatch):
+    from RL_Framework.infra.elastic import native_nccl as native
+
+    engine = SimpleNamespace(_native_weight_snapshots={"a": ({}, {}, None)})
+    monkeypatch.setenv("MONZA_NATIVE_METADATA_BATCH", "32")
+    with pytest.raises(ValueError, match="max_metadata_batch"):
+        native.send_lane(engine, {"requests": [{"uri": "a"}, {"uri": "a", "max_metadata_batch": bad}]})
+    assert not hasattr(engine, "_native_send_pairs")
+    with pytest.raises(ValueError, match="selected"):
+        native._selected_batch(bad)
+
+
+def test_newer_peer_capability_is_not_a_selected_batch(monkeypatch):
+    from RL_Framework.infra.elastic import native_nccl as native
+
+    monkeypatch.setenv("MONZA_NATIVE_METADATA_BATCH", "32")
+    future = native.transport.MAX_METADATA_BATCH + 1
+    assert native._metadata_batch({"max_metadata_batch": future}) == 32
+    with pytest.raises(ValueError, match="selected"):
+        native._selected_batch(future)

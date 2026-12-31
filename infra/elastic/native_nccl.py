@@ -79,6 +79,7 @@ def receive_native_snapshot(engine, snapshot_path, target_core_id, lane, uri, ma
                    run_id=os.environ["MONZA_HYBRID_RUN_ID"],
                    generation=int(os.environ["MONZA_HYBRID_GENERATION"]),
                    launch_owner=os.environ["MONZA_HYBRID_LAUNCH_OWNER"])
+    request["max_metadata_batch"] = transport.MAX_METADATA_BATCH
     if runtime_id := getattr(engine, "_native_runtime_id", None):
         request["runtime_id"] = runtime_id
     spec = _spec(engine, request, 1, store)
@@ -91,6 +92,7 @@ def receive_native_snapshot(engine, snapshot_path, target_core_id, lane, uri, ma
         raise ValueError("native Hybrid transfer has a different lane, generation or revision")
     header.pop("uri")
     header.pop("session_id")
+    metadata_batch = _selected_batch(header.pop("metadata_batch", 1))
     model = header.pop("extra")
     cpu_names = set(header.pop("cpu_names"))
     for qualified, tensor in transport.receive_weights(spec, communicator=comm):
@@ -101,18 +103,36 @@ def receive_native_snapshot(engine, snapshot_path, target_core_id, lane, uri, ma
     receipt.update(lane_snapshot_id=receipt["snapshot_id"], snapshot_id=manifest["snapshot_id"],
                    target_core_id=target_core_id, source_uri=uri, nccl_session=spec.session_id)
     engine._native_receive_pair = spec, comm
+    engine._native_metadata_batch = metadata_batch
     request_path.unlink(missing_ok=True)
     return receipt
 
 
+def _selected_batch(value):
+    if type(value) is not int or not 1 <= value <= transport.MAX_METADATA_BATCH:
+        raise ValueError("Invalid selected metadata batch")
+    return value
+
+
+def _metadata_batch(request):
+    size = int(os.getenv("MONZA_NATIVE_METADATA_BATCH", "1"))
+    if not 1 <= size <= transport.MAX_METADATA_BATCH:
+        raise ValueError(f"MONZA_NATIVE_METADATA_BATCH must be between 1 and {transport.MAX_METADATA_BATCH}")
+    # Older workers do not advertise batching and require the original header.
+    limit = request.get("max_metadata_batch", 1)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Invalid peer max_metadata_batch")
+    return min(size, limit)
+
+
 def send_lane(engine, target):
     sent = []
-    for request in target["requests"]:
+    # Validate every owned request before opening any of the lanes.
+    owned = [(request, _metadata_batch(request)) for request in target["requests"]
+             if engine._native_weight_snapshots.get(request["uri"]) is not None]
+    for request, size in owned:
         uri = request["uri"]
-        captured = engine._native_weight_snapshots.get(uri)
-        if captured is None:
-            continue  # This Core rank is not the owner of this receiver's source lane.
-        header, tensors, ready = captured
+        header, tensors, ready = engine._native_weight_snapshots[uri]
         # One receiver-owned port per physical shard. Keep the pair across
         # revisions; replace the old local handle if the process was relaunched.
         route = (request["node"], request["gpu"])
@@ -127,10 +147,13 @@ def send_lane(engine, target):
                                                timedelta(seconds=300), wait_for_workers=False, use_libuv=False)
             spec = _spec(engine, request, 0, store)
         comm = transport._communicator(spec)
-        comm.group.broadcast_obj(dict(header, uri=uri, session_id=spec.session_id), src=0)
+        envelope = dict(header, uri=uri, session_id=spec.session_id)
+        if size > 1:
+            envelope["metadata_batch"] = size
+        comm.group.broadcast_obj(envelope, src=0)
         if ready is not None:
             torch.cuda.current_stream(spec.device).wait_event(ready)
-        transport.send_weights(tensors.items(), spec, communicator=comm)
+        transport.send_weights(tensors.items(), spec, communicator=comm, metadata_batch_size=size)
         engine._native_send_pairs[route] = spec, comm
         sent.append(request["rank"])
     return {"sent_lanes": sent}
@@ -140,7 +163,8 @@ def send_gradients(engine, tensors):
     """Hybrid rank 1 sends after Core grants the transfer on the control socket."""
     spec, comm = engine._native_receive_pair
     gradients = ((str(i), grad) for i, grad in enumerate(tensors))
-    transport.send_weights(gradients, spec, src=1, communicator=comm)
+    transport.send_weights(gradients, spec, src=1, communicator=comm,
+                           metadata_batch_size=getattr(engine, "_native_metadata_batch", 1))
 
 
 def receive_gradients(engine, session_id):
