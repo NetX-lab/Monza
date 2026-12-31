@@ -104,6 +104,8 @@ def receive_native_snapshot(engine, snapshot_path, target_core_id, lane, uri, ma
                    target_core_id=target_core_id, source_uri=uri, nccl_session=spec.session_id)
     engine._native_receive_pair = spec, comm
     engine._native_metadata_batch = metadata_batch
+    if os.environ.get("MONZA_LITE_SEEDED_RETRY") == "1":
+        print("[M-negotiated]", metadata_batch, flush=True)
     request_path.unlink(missing_ok=True)
     return receipt
 

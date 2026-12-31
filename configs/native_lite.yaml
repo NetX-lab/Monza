@@ -1,0 +1,50 @@
+base_config: r2e_qwen3_14b_16gpu.yaml
+train_gpus: 2
+rollout_gpus: 6
+n_total_gpus: 8
+num_nodes: 4
+gpus_per_node_override: 2
+rollout_gpus_per_node: 2
+hardware:
+  gpus_per_node: 2
+train_gpus_per_node: 2
+train_tp_size: 2
+vllm_num_instances: 4
+heterogeneous_rollout:
+  max_model_len: 4096
+  scheduling:
+    cmlfq_buckets:
+      long:
+        max_tokens: 4096
+  total_gpus: 6
+  instances:
+    - {instance_id: rollout-0, tp: 2}
+    - {instance_id: rollout-1, tp: 2}
+    - {instance_id: rollout-2, tp: 1}
+    - {instance_id: rollout-3, tp: 1}
+global_resource_planner:
+  allocation_granularity_gpus: 2
+  min_train_gpus: 2
+  min_rollout_gpus: 6
+  allowed_train_tp: [2]
+  allowed_rollout_tp: [1, 2]
+  tp4_loan_target: rollout-1
+  tp4_survivor_service_ids: [rollout-0, rollout-2, rollout-3]
+  # Initial concurrency budget, subject to the measured supply check.
+  tp4_survivor_capacity: 40
+  tp4_borrow_threshold: 40
+  tp4_retain_threshold: 40
+  tp4_waterlevel_enabled: true
+  gradient_transport_backend: nccl
+model_arch_config: model_arch_config/qwen3-4b.yaml
+model_path: Qwen/Qwen3-4B
+tokenizer_path: Qwen/Qwen3-4B
+max_seq_length: 4096
+max_new_tokens: 512
+temperature: 1.0
+top_p: 1.0
+kl_coef: 0.0
+seed: 137
+total_steps: 80
+eval_interval: 80
+r2e_max_turns: 3

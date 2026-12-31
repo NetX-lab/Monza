@@ -295,6 +295,8 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
                 print("[G-route]", step, final_hybrid, "hybrid_groups", sum(map(len, hybrid_ids.values())), flush=True)
 
         _verify_lanes(trainer, register)
+        if os.environ.get("MONZA_LITE_SEEDED_RETRY") == "1":
+            trainer._trace_train_phase(step, "lite_lane_claims", core=core_ids, hybrid=hybrid_ids)
         claims.finish()
 
         def close_tasks():

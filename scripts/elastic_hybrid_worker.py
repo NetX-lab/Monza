@@ -368,7 +368,13 @@ def _serve_tasks(args, engine, residency=None):
                     if data.get("claim_groups"):
                         channel = HeldGroupChannel(task_path, data)
                         groups = _held_groups(engine, group, channel, args)
+                        audit_skips = os.environ.get("MONZA_LITE_SEEDED_RETRY") == "1"
+                        if audit_skips:
+                            before = engine.skipped_zero_advantage_backwards
                         payload = engine.compute_elastic_grouped_gradient_payload(groups, **metadata)
+                        if audit_skips and payload is not None:
+                            skipped = engine.skipped_zero_advantage_backwards - before
+                            os.write(1, f"[LiteZ] {metadata['step']} {os.environ['RANK']} {skipped}\n".encode("ascii"))
                     else:
                         engine.recompute_logprobs(group)
                         payload = engine.compute_elastic_gradient_payload(group, **metadata)

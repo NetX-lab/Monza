@@ -246,10 +246,19 @@ class VLLMRolloutEngine:
                     raise
                 logger.warning("Retrying completion once after HTTP disconnect: %r (url=%s)",
                                error, self.completions_url)
-                response = await self.http_client.post(
-                    self.completions_url,
-                    json=payload, **request_options,
-                )
+                try:
+                    response = await self.http_client.post(
+                        self.completions_url, json=payload, **request_options,
+                    )
+                except httpx.ReadError:
+                    if (os.environ.get("MONZA_LITE_SEEDED_RETRY") != "1" or payload.get("seed") is None
+                            or not capture_behavior or kv_transfer_params is not None):
+                        raise
+                    # A second pooled socket can also be stale. Leave concurrent users alone.
+                    logger.warning("Final seeded completion retry on a fresh connection (url=%s)",
+                                   self.completions_url)
+                    async with httpx.AsyncClient(timeout=self.http_client.timeout, trust_env=False) as fresh:
+                        response = await fresh.post(self.completions_url, json=payload, **request_options)
 
             if response.status_code != 200:
                 error_text = response.text
