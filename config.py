@@ -702,6 +702,12 @@ def validate_grpo_objective(config) -> None:
     objective = getattr(config, "grpo_objective", "legacy")
     if objective not in {"legacy", "decoupled"}:
         raise ValueError("grpo_objective must be 'legacy' or 'decoupled'")
+    reuse = getattr(config, "megatron_grouped_forward_anchor", False)
+    if type(reuse) is not bool:
+        raise ValueError("megatron_grouped_forward_anchor must be a boolean")
+    if reuse and (objective != "decoupled" or config.kl_coef != 0.0
+                  or getattr(config, "megatron_model_family", "default") != "default"):
+        raise ValueError("Grouped forward anchors require base decoupled GRPO without KL")
     if objective == "legacy":
         return
     if config.train_backend != "megatron_core":
@@ -769,6 +775,7 @@ class AsyncRLConfig:
     megatron_use_transformer_engine: bool = False
     megatron_use_cpu_initialization: bool = False
     megatron_recompute_num_layers: int = 1
+    megatron_skip_zero_advantage_backward: bool = field(default=False, kw_only=True)
 
 
     max_concurrent_rollouts: int = 64
@@ -780,6 +787,7 @@ class AsyncRLConfig:
 
 
     grpo_objective: str = "legacy"  # legacy | decoupled
+    megatron_grouped_forward_anchor: bool = field(default=False, kw_only=True)
     recompute_logprobs: bool = True
     # Recompute can use a smaller temporary batch than the training update.
     # This preserves the requested training micro-batch while bounding logits.
@@ -905,6 +913,8 @@ class AsyncRLConfig:
 
     def __post_init__(self):
         """Post init."""
+        if type(self.megatron_skip_zero_advantage_backward) is not bool:
+            raise ValueError("megatron_skip_zero_advantage_backward must be a boolean")
         if not self.tokenizer_path:
             self.tokenizer_path = self.model_path
 

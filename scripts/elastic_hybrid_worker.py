@@ -200,6 +200,9 @@ def _check_training_task(engine, data):
     objective = getattr(engine, "grpo_objective", "legacy")
     if data.get("grpo_objective", "legacy") != objective:
         raise ValueError("Hybrid task and worker have different GRPO objectives")
+    if data.get("claim_groups") and data.get("grouped_forward_anchor", False) is not getattr(
+            engine, "grouped_forward_anchor", False):
+        raise ValueError("Core and Hybrid disagree on grouped forward anchors")
     if objective == "decoupled":
         if int(data["state_version"]) != engine.optimizer_revision:
             raise ValueError("Hybrid anchor requires the task's installed optimizer revision")
@@ -208,7 +211,8 @@ def _check_training_task(engine, data):
 def _held_groups(engine, group, channel, args):
     sequence = 1
     while group is not None:
-        engine.recompute_logprobs(group)
+        if not getattr(engine, "grouped_forward_anchor", False):
+            engine.recompute_logprobs(group)
         yield group
         if int(os.environ.get("RANK", "0")) == 0:
             channel.request(sequence)
@@ -393,7 +397,9 @@ def _serve_tasks(args, engine, residency=None):
                         else:
                             engine.apply_elastic_gradient_update(update.tensors, state_version=update.state_version)
                 _retire_task(task_path, channel)
-            except Exception:
+            except BaseException:
+                if getattr(engine, "_g_tx", None) is not None:
+                    engine._g_tx.abort()
                 if not owns_task:
                     # A cancelled launch must never rename a replacement launch's input.
                     raise

@@ -47,6 +47,7 @@ class MegatronCoreTrainEngine:
         learning_rate: float = 1e-6,
         kl_coef: float = 0.001,
         clip_epsilon: float = 0.2,
+        grouped_forward_anchor: bool = False,
         micro_batch_size: int = 1,
         recompute_micro_batch_size: int = 1,
         train_tp_size: int = 1,
@@ -73,12 +74,18 @@ class MegatronCoreTrainEngine:
         use_transformer_engine: bool = True,
         use_cpu_initialization: bool = False,
         recompute_num_layers: int = 1,
+        skip_zero_advantage_backward: bool = False,
         sync_path: str = "./logs/async_rl_weights",
         grpo_objective: str = "legacy",
         hybrid_weight_transport: str = "tcp",
     ):
         if grpo_objective not in {"legacy", "decoupled"}:
             raise ValueError(f"Unknown grpo_objective: {grpo_objective}")
+        if type(grouped_forward_anchor) is not bool or (
+            grouped_forward_anchor and (grpo_objective != "decoupled" or kl_coef != 0.0)
+        ):
+            raise ValueError("Grouped forward anchors require decoupled GRPO without KL")
+        self.grouped_forward_anchor = grouped_forward_anchor
         self.grpo_objective = grpo_objective
         self.train_backend = "megatron_core"
         self.model_path = model_path
@@ -117,6 +124,10 @@ class MegatronCoreTrainEngine:
         self.use_transformer_engine = use_transformer_engine
         self.use_cpu_initialization = use_cpu_initialization
         self.recompute_num_layers = recompute_num_layers
+        if type(skip_zero_advantage_backward) is not bool:
+            raise ValueError("skip_zero_advantage_backward must be a boolean")
+        self.skip_zero_advantage_backward = skip_zero_advantage_backward
+        self.skipped_zero_advantage_backwards = 0
 
         self.rank = int(os.getenv("RANK", "0"))
         self.local_rank = int(os.getenv("LOCAL_RANK", "0"))
@@ -603,6 +614,7 @@ class MegatronCoreTrainEngine:
                 scale = len(micro_batch["trajectories"]) / max(len(trajectories), 1)
                 local_stats.append(self._backward_core_micro_batch(
                     micro_batch, scale, core_scale=self._elastic_core_loss_scale(),
+                    accumulated=bool(local_stats),
                 ))
             epoch_stats.append(self._finalize_core_update(local_stats))
         result = self._merge_stats(epoch_stats)
@@ -622,25 +634,31 @@ class MegatronCoreTrainEngine:
         sample_scale = self.get_data_parallel_world_size() / global_sample_count
         recompute_s = 0.
         local_stats = []
+        reuse = getattr(self, "grouped_forward_anchor", False)
+        if reuse:
+            self._set_train_mode(True)
         for group in groups:
-            started = time.monotonic()
-            self.recompute_logprobs(group)
-            anchored = time.monotonic()
-            recompute_s += anchored - started
-            if is_decoupled(self):
-                validate_anchor_rows(group, revision)
-            for micro_batch in self._iter_micro_batches(group):
+            if not reuse:
+                started = time.monotonic()
+                self.recompute_logprobs(group)
+                recompute_s += time.monotonic() - started
+            for micro_batch in self._group_batches(group, revision, reuse):
                 scale = len(micro_batch["trajectories"]) * sample_scale
-                local_stats.append(self._backward_core_micro_batch(micro_batch, scale))
+                local_stats.append(self._backward_core_micro_batch(micro_batch, scale, accumulated=bool(local_stats)))
 
         result = self._finalize_core_update(local_stats)
         result["version"] = self.current_version
         return result, recompute_s
 
-    def _backward_core_micro_batch(self, micro_batch, scale, *, core_scale=1.0):
+    def _backward_core_micro_batch(self, micro_batch, scale, *, accumulated=False, core_scale=1.0):
         logits = self._forward(micro_batch)
         loss, stats = self._loss(micro_batch, logits)
         del logits
+        # Keep the first backward even in an entirely neutral update, so
+        # optimizers still see explicit zero gradients and advance their state.
+        if stats.pop("_zero_gradient", False) and accumulated:
+            self.skipped_zero_advantage_backwards += 1
+            return stats
         scaled_loss = loss * scale
         if core_scale != 1.0:
             scaled_loss = scaled_loss * core_scale
@@ -1251,16 +1269,33 @@ class MegatronCoreTrainEngine:
         self._set_train_mode(True)
         local_stats = []
         sample_count = 0
+        reuse = normalized_by_global_batch and getattr(self, "grouped_forward_anchor", False)
         for group in groups:
-            if is_decoupled(self):
-                validate_anchor_rows(group, state_version)
-            for micro_batch in self._iter_micro_batches(group):
+            for micro_batch in self._group_batches(group, state_version, reuse):
                 count = len(micro_batch["trajectories"])
                 loss, stats = self._loss(micro_batch, self._forward(micro_batch))
+                final = bool(micro_batch["trajectories"][-1].get("_last_native_grant"))
+                neutral = stats.pop("_zero_gradient", False)
+                if neutral and local_stats and not final:
+                    self.skipped_zero_advantage_backwards += 1
+                    local_stats.append(stats)
+                    del loss
+                    continue
                 scaled_loss = loss * (count / denominator)
                 if self.optimizer is not None:
                     scaled_loss = self.optimizer.scale_loss(scaled_loss)
+                if final:
+                    # Keep an explicit zero backward on this one microbatch if Z would skip it.
+                    from RL_Framework.infra.elastic.ready_transfer import ReadyTransfer
+                    if not normalized_by_global_batch or len(self.model) != 1 or getattr(self, "_g_tx", None):
+                        raise RuntimeError("Unexpected final Hybrid grant")
+                    self._g_tx = ReadyTransfer(self.model[0], self._native_receive_pair,
+                                               epoch=int(membership_epoch), source=int(state_version), step=int(step),
+                                               metadata_batch_size=getattr(self, "_native_metadata_batch", 1))
+                    self._g_tx.arm()
                 scaled_loss.backward()
+                if final:
+                    print("[G-armed]", step, "neutral", neutral, "Z_total", self.skipped_zero_advantage_backwards, flush=True)
                 del loss, scaled_loss
                 local_stats.append(stats)
             sample_count += len(group)
@@ -1689,6 +1724,21 @@ class MegatronCoreTrainEngine:
             receipt["actual_donor_uri"] = str(actual_donor_uri)
         return receipt
 
+    def _group_batches(self, rows, revision, reuse):
+        if not reuse:
+            if is_decoupled(self):
+                validate_anchor_rows(rows, revision)
+            yield from self._iter_micro_batches(rows)
+            return
+        if any("anchor_optimizer_revision" in row for row in rows):
+            raise ValueError("Forward anchors cannot replace a supplied fixed anchor")
+        validate_behavior_rows(rows)
+        for start in range(0, len(rows), self.micro_batch_size):
+            if self.optimizer_revision != revision:
+                raise RuntimeError("Optimizer revision changed inside a grouped update")
+            batch = rows[start:start + self.micro_batch_size]
+            yield self._pad_micro_batch(batch, require_anchor=False, forward_anchor=True)
+
     def _iter_micro_batches(self, trajectories: list[dict[str, Any]]):
         for start in range(0, len(trajectories), self.micro_batch_size):
             rows = trajectories[start : start + self.micro_batch_size]
@@ -1702,7 +1752,7 @@ class MegatronCoreTrainEngine:
     def _pad_micro_batch(
         self,
         trajectories: list[dict[str, Any]],
-        *, require_anchor: bool = True,
+        *, require_anchor: bool = True, forward_anchor: bool = False,
     ) -> dict[str, Any]:
         device = self._device()
         max_length = max(int(item["input_ids"].shape[-1]) for item in trajectories)
@@ -1716,7 +1766,8 @@ class MegatronCoreTrainEngine:
         decoupled = is_decoupled(self)
         old_logprobs = (torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
                         if require_anchor else None)
-        behavior_logprobs = torch.zeros_like(old_logprobs) if require_anchor and decoupled else None
+        behavior_logprobs = (torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
+                              if decoupled and (require_anchor or forward_anchor) else None)
         loss_mask = torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
         rewards = torch.zeros(batch_size, dtype=torch.float32, device=device)
         advantages = torch.zeros_like(rewards)
@@ -1726,12 +1777,12 @@ class MegatronCoreTrainEngine:
             if require_anchor:
                 if decoupled:
                     _validate_probability(trajectory, "logprobs", contents=False)
-                    _validate_probability(trajectory, "behavior_logprobs", contents=False)
                 values = trajectory["logprobs"].detach()
                 old_logprobs[index, :values.shape[1]] = values[0].to(device)
-                if decoupled:
-                    values = trajectory["behavior_logprobs"].detach()
-                    behavior_logprobs[index, :values.shape[1]] = values[0].to(device)
+            if behavior_logprobs is not None:
+                _validate_probability(trajectory, "behavior_logprobs", contents=False)
+                values = trajectory["behavior_logprobs"].detach()
+                behavior_logprobs[index, :values.shape[1]] = values[0].to(device)
             loss_mask[index, :length] = trajectory["loss_mask"][0].to(device)
             rewards[index] = trajectory["rewards"].reshape(-1)[0].to(device)
             advantages[index] = trajectory.get(
@@ -1747,8 +1798,10 @@ class MegatronCoreTrainEngine:
         }
         if require_anchor:
             result["old_logprobs"] = old_logprobs
-            if decoupled:
-                result["behavior_logprobs"] = behavior_logprobs
+        if behavior_logprobs is not None:
+            result["behavior_logprobs"] = behavior_logprobs
+        if forward_anchor:
+            result["forward_anchor"] = True
         return result
 
     def _forward(self, micro_batch: dict[str, Any]) -> torch.Tensor:
@@ -1824,7 +1877,9 @@ class MegatronCoreTrainEngine:
         action_positions = loss_mask.nonzero(as_tuple=True)
         action_rows = action_positions[0]
         current = self._action_log_probs(logits, micro_batch["input_ids"], action_positions)
-        anchor = micro_batch["old_logprobs"].detach()[:, 1:][action_positions]
+        # Detach the denominator only. The numerator must still carry the policy gradient.
+        anchor = (current.detach() if micro_batch.get("forward_anchor")
+                  else micro_batch["old_logprobs"].detach()[:, 1:][action_positions])
         advantages = micro_batch["advantages"][action_rows]
         action_counts = loss_mask.sum(dim=-1).clamp_min(1.0)[action_rows]
         decoupled = is_decoupled(self)
@@ -1835,6 +1890,20 @@ class MegatronCoreTrainEngine:
             weights = loss_mask[action_positions]
         return self._loss_from_actions(
             current, anchor, advantages, weights, action_counts, micro_batch["rewards"],
+        )
+
+    def _dense_policy_only(self):
+        # Restrict the optimization to one dense replica. Expert and MTP
+        # modules can inject auxiliary derivatives during backward.
+        return (
+            type(self) is MegatronCoreTrainEngine
+            and self.kl_coef == 0.0
+            and self.train_pp_size == self.train_cp_size == self.train_ep_size == 1
+            and self.world_size == self.train_tp_size
+            and self.provider is not None
+            and getattr(self.provider, "num_moe_experts", -1) in (None, 0)
+            and not getattr(self.provider, "num_experts", None)
+            and not getattr(self.provider, "mtp_num_layers", None)
         )
 
     def _loss_from_actions(self, current, anchor, advantages, weights, action_counts, rewards):
@@ -1848,19 +1917,26 @@ class MegatronCoreTrainEngine:
         pg = (weights_per_trajectory * pg_per_action).sum() / sample_count
         kl = (weights_per_trajectory * kl_per_action).sum() / sample_count
         loss = pg + self.kl_coef * kl
+        stats = dict(loss=loss.detach(), pg_loss=pg.detach(), kl=kl.detach(),
+                     reward_sum=rewards.sum().detach(), n_samples=float(sample_count), n_updates=1.0)
         if is_decoupled(self):
-            checks = torch.stack((torch.isfinite(current).all() & (current <= 1e-6).all(),
-                torch.isfinite(weights).all() & (weights > 0).all(), torch.isfinite(loss)))
-            # One combined host read before backward; no diagnostic reductions.
-            for valid, message in zip(checks.tolist(), (
+            checks = [torch.isfinite(current).all() & (current <= 1e-6).all(),
+                      torch.isfinite(weights).all() & (weights > 0).all(), torch.isfinite(loss)]
+            if getattr(self, "skip_zero_advantage_backward", False) and self._dense_policy_only():
+                # Check every active action. A zero scalar loss can also
+                # result from cancellation between nonzero advantages.
+                checks.append((advantages == 0).all())
+            # Include the predicate in the existing host read.
+            flags = torch.stack(checks).tolist()
+            if len(flags) == 4:
+                stats["_zero_gradient"] = flags.pop()
+            for valid, message in zip(flags, (
                     "Active current logprobs must be finite and nonpositive",
                     "Raw anchor/behavior importance ratios overflowed or underflowed",
                     "Decoupled PPO loss is nonfinite")):
                 if not valid:
                     raise FloatingPointError(message)
-        return loss, dict(loss=loss.detach(), pg_loss=pg.detach(), kl=kl.detach(),
-            reward_sum=rewards.sum().detach(),
-            n_samples=float(sample_count), n_updates=1.0)
+        return loss, stats
 
     def _reduce_stats(self, stats: dict[str, float], *, with_context_parallel=True) -> dict[str, float]:
         updates = float(stats["n_updates"])

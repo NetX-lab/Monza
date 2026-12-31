@@ -1218,6 +1218,8 @@ class AsyncRLTrainer:
         try:
             stats, recompute_s = engine.grpo_update_grouped(owned, global_sample_count=count)
         except Exception as exc:
+            if getattr(engine, "_g_rx", None) is not None:
+                engine._g_rx.abort()
             # If backward failed while holding a group, re-enter the claims
             # protocol so every Core observes the failed assignment.
             owned.throw(exc)
@@ -3456,6 +3458,8 @@ class AsyncRLTrainer:
                 from RL_Framework.infra.elastic.held_group_protocol import HeldGroupChannel
 
                 task_data["claim_groups"] = True
+                if getattr(self.train_engine, "grouped_forward_anchor", False):
+                    task_data["grouped_forward_anchor"] = True
                 channels[worker_id] = HeldGroupChannel(task_path, task_data)
             registered = False
             try:

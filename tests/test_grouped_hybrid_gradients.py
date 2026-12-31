@@ -217,10 +217,10 @@ def test_grouped_claims_match_two_full_batch_adam_updates(monkeypatch):
         engine.get_data_parallel_world_size = lambda: 1
         engine.get_data_parallel_rank = lambda: 0
         engine._iter_micro_batches = lambda rows: (
-            {"trajectories": rows[i:i + 2]} for i in range(0, len(rows), 2)
+            {"trajectories": [{"value": x} for x in rows[i:i + 2]]} for i in range(0, len(rows), 2)
         )
         engine._forward = lambda batch, model=model: (
-            model.weight - torch.tensor(batch["trajectories"])
+            model.weight - torch.tensor([r["value"] for r in batch["trajectories"]])
         ).square().mean()
         engine._loss = lambda batch, loss: (
             loss, dict(loss=float(loss.detach()), pg_loss=float(loss.detach()),
@@ -304,8 +304,10 @@ def _two_core_updates(rank, store, missing_lane):
             engine.get_data_parallel_rank = lambda: rank
             engine._device = lambda: "cpu"
             engine._parallel_state = lambda: SimpleNamespace(get_data_parallel_group=lambda **_: core_group)
-            engine._iter_micro_batches = lambda rows: [{"trajectories": rows}]
-            engine._forward = lambda batch: (model.weight - torch.tensor(batch["trajectories"])).square().mean()
+            engine._iter_micro_batches = lambda rows: [{"trajectories": [{"value": x} for x in rows]}]
+            engine._forward = lambda batch: (
+                model.weight - torch.tensor([r["value"] for r in batch["trajectories"]])
+            ).square().mean()
             engine._loss = lambda batch, loss: (loss, dict(loss=loss.detach(), pg_loss=loss.detach(),
                 n_samples=len(batch["trajectories"]), reward_sum=0., kl=0.))
             return engine
