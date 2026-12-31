@@ -140,6 +140,7 @@ __all__ = (
     _HYBRID_POOL_EXPORTS
     + _GRADIENT_IPC_EXPORTS
     + [
+        "enable_cross_round",
         "ManagedRolloutProcess",
         "RuntimeElasticExecutor",
         "RuntimeReconfigurationResult",
@@ -151,3 +152,27 @@ __all__ = (
     + _NATIVE_RDMA_EXPORTS
     + _DECOUPLED_RING_EXPORTS
 )
+
+
+def enable_cross_round(trainer):
+    """Opt a fully initialized, fixed-topology streaming trainer into one-step carry."""
+    import os
+    import torch.distributed as dist
+    from .cross_round import CrossRound
+    from .weight_refresh import gradient_only_workers
+
+    cfg = trainer.config
+    planner = cfg.global_resource_planner
+    engine = trainer.train_engine
+    if os.environ.get("MONZA_GRADIENT_READY", "0") != "0":
+        raise ValueError("Select one receiver per NCCL lane: disable gradient-ready transfer first")
+    if (not gradient_only_workers(cfg) or planner.gradient_transport_backend != "nccl"
+            or not planner.tp4_loan_target or cfg.batch_size != 96 or cfg.n_samples != 4
+            or cfg.sync_interval != 1 or cfg.ppo_epochs != 1
+            or cfg.train_tp_size != 2 or cfg.train_dp_size != 1
+            or not trainer._bounded_rollout_production or trainer.start_step != 0
+            or engine.optimizer_revision != 0 or getattr(engine, "_cross_round", None) is not None):
+        raise ValueError("Require fresh TP2, native waterlevel, one Adam and 24 groups of four")
+    if trainer.control is None or dist.get_backend(trainer.control) != "gloo" or dist.get_world_size(trainer.control) != 2:
+        raise ValueError("Supply both Core lanes with the same two-rank Gloo control group")
+    engine._cross_round = CrossRound(trainer)
