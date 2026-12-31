@@ -89,7 +89,7 @@ def slurm_step(host, *args, gpus_per_host, cpus=4):
             f"--gres=gpu:{gpus_per_host}", f"--cpus-per-task={cpus}", "--cpu-bind=none", *map(str, args)]
 
 
-def train_command(placement, host, config_path, tasks, master_port):
+def train_command(placement, host, config_path, tasks, master_port, *, lite=False):
     hosts = placement["train_hosts"]
     devices = placement["train_gpu_ids"][host]
     ranks = (["--standalone"] if len(hosts) == 1 else
@@ -97,7 +97,8 @@ def train_command(placement, host, config_path, tasks, master_port):
               f"--master-addr={hosts[0]}", f"--master-port={master_port}"])
     return slurm_step(host, "env", "CUDA_VISIBLE_DEVICES=" + ",".join(map(str, devices)),
                       sys.executable, "-B", "-m", "torch.distributed.run", *ranks,
-                      f"--nproc-per-node={len(devices)}", "--module", "RL_Framework.examples.r2e_gym_1938329",
+                      f"--nproc-per-node={len(devices)}", "--module",
+                      "RL_Framework.examples.native_lite" if lite else "RL_Framework.examples.r2e_gym_1938329",
                       "--config", config_path, "--tasks", tasks, gpus_per_host=placement["gpus_per_host"], cpus=24)
 
 
@@ -347,13 +348,25 @@ def supervise(args):
     nodes = allocation_nodes(os.environ)
     config, placement = bind_placement(load_config(str(preset)), nodes, model, run_dir,
         gpus_per_host=gpus_per_host, tasks=tasks, history_jsonl=history_path)
+    arm = getattr(args, "lite_arm", None)
+    if arm:
+        if not __debug__ or config.seed != 137 or config.batch_size != 96:
+            raise ValueError("Use the R2E-Lite preset, seed 137, batch 96 and normal Python flags")
+        config.seed = args.lite_seed
+        config.total_steps = config.eval_interval = args.lite_steps
+        config.megatron_grouped_forward_anchor = arm != "baseline"
+        config.megatron_skip_zero_advantage_backward = arm in ("rmz", "rgmz")
+        os.environ.update(MONZA_LITE_DATA=str(tasks.parent),
+                          MONZA_GRADIENT_READY="1" if arm == "rgmz" else "0",
+                          MONZA_NATIVE_METADATA_BATCH="1" if arm in ("baseline", "r") else "32",
+                          MONZA_LITE_SEEDED_RETRY="1")
     config_path = run_dir / "planned.yaml"
     config.to_yaml(str(config_path))
     controller_hosts = placement["rollout_controller_hosts"]
     controller_commands = {host: slurm_step(host, sys.executable, "-B", Path(__file__).resolve(),
         "--node", host, "--config", config_path, "--run-dir", run_dir, gpus_per_host=gpus_per_host)
         for host in controller_hosts}
-    core_commands = {host: train_command(placement, host, config_path, tasks, config.master_port)
+    core_commands = {host: train_command(placement, host, config_path, tasks, config.master_port, lite=bool(arm))
                      for host in placement["train_hosts"]}
     write_json(run_dir / "placement.json", dict(placement, controller_commands=controller_commands,
                                                 core_commands=core_commands))
@@ -423,6 +436,9 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="Override the shipped 16-GPU preset")
     parser.add_argument("--history-jsonl", type=Path, help="Measured request lengths for initial GRP")
     parser.add_argument("--plan-only", action="store_true", help="Write planned.yaml and launch commands, then exit")
+    parser.add_argument("--lite-arm", choices=("baseline", "r", "rm", "rmz", "rgmz"))
+    parser.add_argument("--lite-seed", type=int, choices=(137, 138, 139), default=137)
+    parser.add_argument("--lite-steps", type=int, choices=(20, 80), default=80)
     parser.add_argument("--node", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.node is None and not (args.source and args.model and args.tasks):

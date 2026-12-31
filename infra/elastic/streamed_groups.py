@@ -101,12 +101,31 @@ class CoreClaims:
                 self.store.delete_key(f"{self.core}/lanes/{sequence}")
 
 
+def _ready_enabled(config, engine, claims):
+    """Only a single Core and one explicitly bound, native gradient-only loan."""
+    value = os.environ.get("MONZA_GRADIENT_READY", "0")
+    if value not in ("0", "1"):
+        raise ValueError("MONZA_GRADIENT_READY must be 0 or 1")
+    if value == "0":
+        return False
+    planner = getattr(config, "global_resource_planner", None)
+    if not (weight_refresh.gradient_only_workers(config)
+            and getattr(planner, "gradient_transport_backend", None) == "nccl"
+            and getattr(planner, "tp4_loan_target", None)
+            and len(claims.cores) == 1 and len(engine.model) == 1
+            and not getattr(getattr(engine, "provider", None), "num_moe_experts", None)
+            and not getattr(getattr(engine, "provider", None), "mtp_num_layers", None)):
+        raise ValueError("Ready gradients require one dense Core and one native waterlevel loan")
+    return True
+
+
 def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
     """Serve Core and Hybrid requests while other replicas compute their last grant."""
 
     engine = trainer.train_engine
     main = trainer.is_main_process
     claims = CoreClaims(trainer, step)
+    ready = _ready_enabled(trainer.config, engine, claims)
     count = trainer.config.batch_size
     group_size = trainer.config.n_samples
     core_ids = {core: [] for core in claims.cores}
@@ -117,6 +136,7 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
     loan.stream_times = dict(group_supply_wait_s=0., prior_publication_wait_s=0., prior_publication_export_s=0.)
 
     def serve():
+        final_hybrid = None
         try:
             while not stop.is_set():
                 claims.check_failure()
@@ -138,7 +158,7 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
                     claims.check_failure()
                     if not needs_boundary:
                         for core in claims.cores:
-                            claims.answer(core, ("finish", (core_ids, hybrid_ids)))
+                            claims.answer(core, ("finish", (core_ids, hybrid_ids, final_hybrid)))
                         return
                     resumed.clear()
                     for core in claims.cores:
@@ -187,6 +207,12 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
                         core_ids[worker].append(identity)
                         claims.answer(worker, ("group", group))
                     else:
+                        # Observe the winner only AFTER the existing policy assigned the last group.
+                        if any("_last_native_grant" in row for row in group):
+                            raise ValueError("Reserved grant field in input trajectory")
+                        if ready and len(batch) == count and not pending:
+                            final_hybrid = worker
+                            group = [*group[:-1], dict(group[-1], _last_native_grant=True)]
                         owned = hybrid_ids.setdefault(worker, [])
                         sequence = len(owned)
                         owned.append(identity)
@@ -237,7 +263,7 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
                 loan.progress()
                 resumed.set()
             else:
-                core_ids, hybrid_ids = value
+                core_ids, hybrid_ids, final_hybrid = value
                 break
             claims.request()
 
@@ -255,8 +281,22 @@ def held_core_groups(trainer, step, batch, held_ids, fill, loan, evidence):
                     raise RuntimeError("Hybrid left before its gradients could be registered")
             engine.set_elastic_batch_partition(len(core_ids[claims.core]) * group_size, count, counts)
             engine.set_elastic_training_step(step, local)
+            if final_hybrid is not None:
+                from RL_Framework.infra.elastic.ready_transfer import ReadyTransfer
+                if local != [final_hybrid] or len(engine.model) != 1:
+                    raise RuntimeError("Expected one paired Hybrid per TP lane")
+                pair, = engine._native_send_pairs.values()
+                epoch = domain.membership_state()["membership_epochs"][final_hybrid]
+                lane = ReadyTransfer(engine.model[0], pair, epoch=int(epoch),
+                                     source=int(engine.optimizer_revision), step=int(step))
+                engine._g_rx = lane
+                lane.listen()
+            if main and ready:
+                print("[G-route]", step, final_hybrid, "hybrid_groups", sum(map(len, hybrid_ids.values())), flush=True)
 
         _verify_lanes(trainer, register)
+        if os.environ.get("MONZA_LITE_SEEDED_RETRY") == "1":
+            trainer._trace_train_phase(step, "lite_lane_claims", core=core_ids, hybrid=hybrid_ids)
         claims.finish()
 
         def close_tasks():

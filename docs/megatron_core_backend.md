@@ -81,6 +81,49 @@ The native distributed checkpoint is the source of truth for training
 resume. The Hugging Face safetensors files are an interoperability artifact
 used only to restart vLLM rollout workers at the configured sync interval.
 
+## Skipping neutral policy gradients
+
+For a dense Megatron-Core policy using decoupled GRPO with no KL penalty,
+enable the optimization with the following configuration.
+
+```yaml
+megatron_skip_zero_advantage_backward: true
+grpo_objective: decoupled
+kl_coef: 0.0
+```
+
+The default is false. With fixed importance weights, zero advantage at
+every active action makes each clipped policy term constant in the logits.
+A zero scalar loss alone has no such implication. The check runs with the
+existing finite-value checks. The forward, behavior and anchor validation,
+loss statistics and global sample count are retained. The first microbatch
+on each replica still backpropagates. Even a fully neutral update therefore
+materializes gradients, runs finalization and advances the optimizer.
+
+Use this only when the policy objective supplies all gradients and there
+are no required per-backward side effects. The built-in guard restricts it
+to the base engine on a single dense data replica with optional tensor
+parallelism. It bypasses expert models, multi-token prediction, pipeline and
+context parallelism, unknown providers and nonzero KL penalties. The
+`skipped_zero_advantage_backwards` counter is local to each engine.
+
+For a controlled two-GPU comparison, make the project importable as
+`RL_Framework` and run the following from the project root.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 \
+TMPDIR=/path/to/run torchrun --standalone --nproc-per-node=2 \
+  scripts/bench_zero_advantage.py /path/to/Qwen3-4B
+```
+
+Run in a fresh worktree. The check uses
+deterministic math SDPA and fixed synthetic sequences. After one warmup
+update it compares four passes (off/on/on/off) at each of eight revisions.
+Only the final control advances Adam. Each rank appends scalar diagnostics
+to `zero-rank<RANK>.jsonl`. Gradients stay on device. This tests pre-update
+equality under that backend. It does not measure independent optimizer
+trajectories, production throughput or downstream accuracy.
+
 ## Direct NCCL rollout refresh
 
 ```yaml
@@ -116,6 +159,34 @@ worker and refresh. Same-node peers normally use NVLink/PCIe; cross-node peers
 use InfiniBand. Two rollout instances increase fan-out traffic, but avoid all
 model checkpoint I/O. The refresh log reports bytes and elapsed seconds for
 effective-bandwidth and congestion monitoring.
+
+## Native Hybrid tensor metadata
+
+Set `MONZA_NATIVE_METADATA_BATCH=32` in the Core process to describe up to
+32 consecutive tensors in a single CPU message. Values from 1 through 64 are
+supported. The default is 1. A worker that omits the capability uses the
+original framing. The installed weight header selects the same batch size for
+the reverse gradient transfer on that lane.
+
+This option is for materialized weight shards and gradient buffers. Tensor
+order, device broadcasts, chunk size, producer and consumer stream fences,
+and the final acknowledgement are unchanged. A larger batch can delay the
+first send. Keep the default for lazy generators or buffers that are reused
+between yields. Streaming exports to vLLM keep their existing framing.
+
+To compare metadata overhead across two GPUs, run the following command
+from the project root with the project importable as `RL_Framework`.
+
+```bash
+torchrun --standalone --nproc-per-node=2 scripts/bench_native_metadata.py
+```
+
+Use one process per host to measure an inter-node link. The benchmark
+interleaves batch sizes 1, 8, 32 and 64 in both directions. It measures the
+slower rank through CUDA synchronization and compares every received byte
+outside the timed region. Exclude the warm-up records with `rep=-1` when
+reporting latency. The synthetic dense profile requires memory for two
+copies of a roughly 4 GB shard on the receiver, plus verification scratch.
 
 ## Verification
 

@@ -41,10 +41,14 @@ phase names allow the same converter to compare baseline runs.
 
 ## Megatron-Core Options
 
+See [grouped forward anchors](grouped_forward_anchor.md) for the opt-in
+`megatron_grouped_forward_anchor` setting and its same-revision assumption.
+
 | Option | Meaning |
 | --- | --- |
 | `megatron_use_precision_aware_optimizer` | Keep optimizer-state precision aligned with mixed precision |
 | `megatron_optimizer_cpu_offload` | Offload optimizer state to CPU |
+| `megatron_skip_zero_advantage_backward` | Skip eligible dense, zero-KL policy backwards when every active advantage is zero. Defaults to false. See [eligibility and checks](megatron_core_backend.md#skipping-neutral-policy-gradients) |
 | `megatron_optimizer_offload_fraction` | Fraction of optimizer state to offload |
 | `megatron_use_cpu_initialization` | Build model weights through CPU initialization |
 | `megatron_grouped_gemm` | Enable grouped GEMM when available |
