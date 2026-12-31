@@ -775,6 +775,7 @@ class AsyncRLConfig:
     megatron_use_transformer_engine: bool = False
     megatron_use_cpu_initialization: bool = False
     megatron_recompute_num_layers: int = 1
+    megatron_skip_zero_advantage_backward: bool = field(default=False, kw_only=True)
 
 
     max_concurrent_rollouts: int = 64
@@ -912,6 +913,8 @@ class AsyncRLConfig:
 
     def __post_init__(self):
         """Post init."""
+        if type(self.megatron_skip_zero_advantage_backward) is not bool:
+            raise ValueError("megatron_skip_zero_advantage_backward must be a boolean")
         if not self.tokenizer_path:
             self.tokenizer_path = self.model_path
 

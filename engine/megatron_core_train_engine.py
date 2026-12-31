@@ -74,6 +74,7 @@ class MegatronCoreTrainEngine:
         use_transformer_engine: bool = True,
         use_cpu_initialization: bool = False,
         recompute_num_layers: int = 1,
+        skip_zero_advantage_backward: bool = False,
         sync_path: str = "./logs/async_rl_weights",
         grpo_objective: str = "legacy",
         hybrid_weight_transport: str = "tcp",
@@ -123,6 +124,10 @@ class MegatronCoreTrainEngine:
         self.use_transformer_engine = use_transformer_engine
         self.use_cpu_initialization = use_cpu_initialization
         self.recompute_num_layers = recompute_num_layers
+        if type(skip_zero_advantage_backward) is not bool:
+            raise ValueError("skip_zero_advantage_backward must be a boolean")
+        self.skip_zero_advantage_backward = skip_zero_advantage_backward
+        self.skipped_zero_advantage_backwards = 0
 
         self.rank = int(os.getenv("RANK", "0"))
         self.local_rank = int(os.getenv("LOCAL_RANK", "0"))
@@ -609,6 +614,7 @@ class MegatronCoreTrainEngine:
                 scale = len(micro_batch["trajectories"]) / max(len(trajectories), 1)
                 local_stats.append(self._backward_core_micro_batch(
                     micro_batch, scale, core_scale=self._elastic_core_loss_scale(),
+                    accumulated=bool(local_stats),
                 ))
             epoch_stats.append(self._finalize_core_update(local_stats))
         result = self._merge_stats(epoch_stats)
@@ -638,16 +644,21 @@ class MegatronCoreTrainEngine:
                 recompute_s += time.monotonic() - started
             for micro_batch in self._group_batches(group, revision, reuse):
                 scale = len(micro_batch["trajectories"]) * sample_scale
-                local_stats.append(self._backward_core_micro_batch(micro_batch, scale))
+                local_stats.append(self._backward_core_micro_batch(micro_batch, scale, accumulated=bool(local_stats)))
 
         result = self._finalize_core_update(local_stats)
         result["version"] = self.current_version
         return result, recompute_s
 
-    def _backward_core_micro_batch(self, micro_batch, scale, *, core_scale=1.0):
+    def _backward_core_micro_batch(self, micro_batch, scale, *, accumulated=False, core_scale=1.0):
         logits = self._forward(micro_batch)
         loss, stats = self._loss(micro_batch, logits)
         del logits
+        # Keep the first backward even in an entirely neutral update, so
+        # optimizers still see explicit zero gradients and advance their state.
+        if stats.pop("_zero_gradient", False) and accumulated:
+            self.skipped_zero_advantage_backwards += 1
+            return stats
         scaled_loss = loss * scale
         if core_scale != 1.0:
             scaled_loss = scaled_loss * core_scale
@@ -1263,6 +1274,11 @@ class MegatronCoreTrainEngine:
             for micro_batch in self._group_batches(group, state_version, reuse):
                 count = len(micro_batch["trajectories"])
                 loss, stats = self._loss(micro_batch, self._forward(micro_batch))
+                if stats.pop("_zero_gradient", False) and local_stats:
+                    self.skipped_zero_advantage_backwards += 1
+                    local_stats.append(stats)
+                    del loss
+                    continue
                 scaled_loss = loss * (count / denominator)
                 if self.optimizer is not None:
                     scaled_loss = self.optimizer.scale_loss(scaled_loss)
@@ -1863,6 +1879,20 @@ class MegatronCoreTrainEngine:
             current, anchor, advantages, weights, action_counts, micro_batch["rewards"],
         )
 
+    def _dense_policy_only(self):
+        # Restrict the optimization to one dense replica. Expert and MTP
+        # modules can inject auxiliary derivatives during backward.
+        return (
+            type(self) is MegatronCoreTrainEngine
+            and self.kl_coef == 0.0
+            and self.train_pp_size == self.train_cp_size == self.train_ep_size == 1
+            and self.world_size == self.train_tp_size
+            and self.provider is not None
+            and getattr(self.provider, "num_moe_experts", -1) in (None, 0)
+            and not getattr(self.provider, "num_experts", None)
+            and not getattr(self.provider, "mtp_num_layers", None)
+        )
+
     def _loss_from_actions(self, current, anchor, advantages, weights, action_counts, rewards):
         log_ratio = current - anchor
         ratio = torch.exp(log_ratio.clamp(min=-20.0, max=20.0))
@@ -1874,19 +1904,26 @@ class MegatronCoreTrainEngine:
         pg = (weights_per_trajectory * pg_per_action).sum() / sample_count
         kl = (weights_per_trajectory * kl_per_action).sum() / sample_count
         loss = pg + self.kl_coef * kl
+        stats = dict(loss=loss.detach(), pg_loss=pg.detach(), kl=kl.detach(),
+                     reward_sum=rewards.sum().detach(), n_samples=float(sample_count), n_updates=1.0)
         if is_decoupled(self):
-            checks = torch.stack((torch.isfinite(current).all() & (current <= 1e-6).all(),
-                torch.isfinite(weights).all() & (weights > 0).all(), torch.isfinite(loss)))
-            # One combined host read before backward; no diagnostic reductions.
-            for valid, message in zip(checks.tolist(), (
+            checks = [torch.isfinite(current).all() & (current <= 1e-6).all(),
+                      torch.isfinite(weights).all() & (weights > 0).all(), torch.isfinite(loss)]
+            if getattr(self, "skip_zero_advantage_backward", False) and self._dense_policy_only():
+                # Check every active action. A zero scalar loss can also
+                # result from cancellation between nonzero advantages.
+                checks.append((advantages == 0).all())
+            # Include the predicate in the existing host read.
+            flags = torch.stack(checks).tolist()
+            if len(flags) == 4:
+                stats["_zero_gradient"] = flags.pop()
+            for valid, message in zip(flags, (
                     "Active current logprobs must be finite and nonpositive",
                     "Raw anchor/behavior importance ratios overflowed or underflowed",
                     "Decoupled PPO loss is nonfinite")):
                 if not valid:
                     raise FloatingPointError(message)
-        return loss, dict(loss=loss.detach(), pg_loss=pg.detach(), kl=kl.detach(),
-            reward_sum=rewards.sum().detach(),
-            n_samples=float(sample_count), n_updates=1.0)
+        return loss, stats
 
     def _reduce_stats(self, stats: dict[str, float], *, with_context_parallel=True) -> dict[str, float]:
         updates = float(stats["n_updates"])

@@ -81,6 +81,7 @@ def create_train_engine(config: AsyncRLConfig) -> TrainEngine:
             use_transformer_engine=config.megatron_use_transformer_engine,
             use_cpu_initialization=config.megatron_use_cpu_initialization,
             recompute_num_layers=config.megatron_recompute_num_layers,
+            skip_zero_advantage_backward=getattr(config, "megatron_skip_zero_advantage_backward", False),
             sync_path=config.sync_path,
         )
 
