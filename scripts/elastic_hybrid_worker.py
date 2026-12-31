@@ -397,7 +397,9 @@ def _serve_tasks(args, engine, residency=None):
                         else:
                             engine.apply_elastic_gradient_update(update.tensors, state_version=update.state_version)
                 _retire_task(task_path, channel)
-            except Exception:
+            except BaseException:
+                if getattr(engine, "_g_tx", None) is not None:
+                    engine._g_tx.abort()
                 if not owns_task:
                     # A cancelled launch must never rename a replacement launch's input.
                     raise

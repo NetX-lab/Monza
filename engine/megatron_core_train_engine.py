@@ -1274,7 +1274,9 @@ class MegatronCoreTrainEngine:
             for micro_batch in self._group_batches(group, state_version, reuse):
                 count = len(micro_batch["trajectories"])
                 loss, stats = self._loss(micro_batch, self._forward(micro_batch))
-                if stats.pop("_zero_gradient", False) and local_stats:
+                final = bool(micro_batch["trajectories"][-1].get("_last_native_grant"))
+                neutral = stats.pop("_zero_gradient", False)
+                if neutral and local_stats and not final:
                     self.skipped_zero_advantage_backwards += 1
                     local_stats.append(stats)
                     del loss
@@ -1282,7 +1284,18 @@ class MegatronCoreTrainEngine:
                 scaled_loss = loss * (count / denominator)
                 if self.optimizer is not None:
                     scaled_loss = self.optimizer.scale_loss(scaled_loss)
+                if final:
+                    # Keep an explicit zero backward on this one microbatch if Z would skip it.
+                    from RL_Framework.infra.elastic.ready_transfer import ReadyTransfer
+                    if not normalized_by_global_batch or len(self.model) != 1 or getattr(self, "_g_tx", None):
+                        raise RuntimeError("Unexpected final Hybrid grant")
+                    self._g_tx = ReadyTransfer(self.model[0], self._native_receive_pair,
+                                               epoch=int(membership_epoch), source=int(state_version), step=int(step),
+                                               metadata_batch_size=getattr(self, "_native_metadata_batch", 1))
+                    self._g_tx.arm()
                 scaled_loss.backward()
+                if final:
+                    print("[G-armed]", step, "neutral", neutral, "Z_total", self.skipped_zero_advantage_backwards, flush=True)
                 del loss, scaled_loss
                 local_stats.append(stats)
             sample_count += len(group)

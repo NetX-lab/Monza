@@ -162,6 +162,14 @@ def send_lane(engine, target):
 def send_gradients(engine, tensors):
     """Hybrid rank 1 sends after Core grants the transfer on the control socket."""
     spec, comm = engine._native_receive_pair
+    lane = getattr(engine, "_g_tx", None)
+    if lane is not None:
+        if lane.spec.session_id != spec.session_id or len(tensors) != len(lane.params):
+            raise ValueError("G sender session or tensor count changed")
+        lane.send_tail()
+        print(f"[G-sent] {lane.key} {len(lane.names)} batch={lane.metadata_batch_size}", flush=True)
+        engine._g_tx = None
+        return
     gradients = ((str(i), grad) for i, grad in enumerate(tensors))
     transport.send_weights(gradients, spec, src=1, communicator=comm,
                            metadata_batch_size=getattr(engine, "_native_metadata_batch", 1))
@@ -169,6 +177,16 @@ def send_gradients(engine, tensors):
 
 def receive_gradients(engine, session_id):
     """Resolve the installed Core lane before granting the sender permission to start."""
+    lane = getattr(engine, "_g_rx", None)
+    if lane is not None:
+        if lane.spec.session_id != session_id:
+            lane.abort()
+            raise ValueError("Wrong early gradient session")
+        def consume():
+            yield from lane.receive()
+            print("[G-received]", lane.key, len(lane.names), flush=True)
+            engine._g_rx = None
+        return consume()
     for spec, comm in getattr(engine, "_native_send_pairs", {}).values():
         if spec.session_id == session_id:
             return (tensor for _, tensor in transport.receive_weights(spec, src=1, communicator=comm))
