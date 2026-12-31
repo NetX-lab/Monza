@@ -46,13 +46,7 @@ def test_nccl_stream_preserves_metadata_and_end_marker(monkeypatch):
         "_communicator",
         lambda spec: FakeCommunicator(spec.rank, metadata, tensors),
     )
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, **_kwargs: self)
-    monkeypatch.setattr(
-        torch.cuda,
-        "current_stream",
-        lambda *_args, **_kwargs: SimpleNamespace(synchronize=lambda: None),
-    )
-    sender = NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cuda:0")
+    sender = NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cpu")
     receiver = NcclReloadSpec("127.0.0.1", 29620, 2, 1, "cpu")
     source = [
         ("model.embed_tokens.weight", torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)),
@@ -74,17 +68,11 @@ def test_send_weights_can_keep_transport_alive(monkeypatch):
     tensors = []
     communicator = FakeCommunicator(0, metadata, tensors)
     monkeypatch.setattr(nccl_weight_sync, "_communicator", lambda _spec: communicator)
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, **_kwargs: self)
-    monkeypatch.setattr(
-        torch.cuda,
-        "current_stream",
-        lambda *_args, **_kwargs: SimpleNamespace(synchronize=lambda: None),
-    )
     keepalive = []
 
     nccl_weight_sync.send_weights(
         [("weight", torch.ones(2, dtype=torch.float32))],
-        NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cuda:0"),
+        NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cpu"),
         keepalive=keepalive,
     )
 
@@ -298,3 +286,83 @@ def test_new_physical_session_rebuilds_then_releases_old_group(session_transport
     assert other.comm is not None
     nccl_weight_sync.clear_communicator_cache()
     assert second.comm is other.comm is None
+
+
+@pytest.mark.parametrize("src", [0, 1])
+@pytest.mark.parametrize("size", [1, 2, 64])
+def test_tensor_metadata_batch_is_an_ordered_stream(src, size):
+    from collections import deque
+
+    frames, chunks = deque(), deque()
+
+    class Lane:
+        def __init__(self, rank):
+            self.rank = rank
+            self.group = self
+
+        def broadcast_obj(self, obj, src):
+            if self.rank == src:
+                frames.append(obj)
+                return obj
+            return frames.popleft()
+
+        def broadcast(self, t, src):
+            if self.rank == src:
+                chunks.append(t.clone())
+            else:
+                t.copy_(chunks.popleft())
+
+    def spec(rank):
+        return NcclReloadSpec("127.0.0.1", 29620, 2, rank, "cpu", chunk_bytes=8)
+
+    source = [
+        ("strided", torch.arange(15).reshape(3, 5).t()),
+        ("empty", torch.empty(0, 2)),
+        ("scalar", torch.tensor(1.5)),
+        ("mixed", torch.arange(7, dtype=torch.bfloat16)),
+        ("end", torch.tensor([False, True])),
+    ]
+    observed = []
+    sent = nccl_weight_sync.send_weights(
+        iter(source), spec(src), communicator=Lane(src), src=src,
+        metadata_batch_size=size, on_tensor=lambda *event: observed.append(event),
+    )
+    assert sent == len(source)
+    assert observed == [(name, t.numel() * t.element_size()) for name, t in source]
+    assert len(frames) == (sent + size - 1) // size + 1
+    assert frames[-1] == {"done": True}
+    assert ("tensors" in frames[0]) == (size > 1)
+    received = nccl_weight_sync.receive_weights(spec(1-src), src=src, communicator=Lane(1-src))
+    for (key, value), (name, tensor) in zip(received, source, strict=True):
+        assert key == name
+        torch.testing.assert_close(value, tensor, rtol=0, atol=0)
+    assert not frames and not chunks
+
+
+def test_default_stream_does_not_read_ahead():
+    frames, chunks = [], []
+    def stream():
+        yield "first", torch.ones(1)
+        assert len(chunks) == 1
+        yield "last", torch.ones(2)
+
+    spec = NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cpu")
+    lane = FakeCommunicator(0, frames, chunks)
+    assert nccl_weight_sync.send_weights(stream(), spec, communicator=lane) == 2
+    assert nccl_weight_sync.send_weights([], spec, communicator=lane, metadata_batch_size=2) == 0
+    assert frames[-2:] == [{"done": True}, {"done": True}]
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 2.5, 65])
+def test_invalid_metadata_batch_fails_before_transport(size):
+    spec = NcclReloadSpec("127.0.0.1", 29620, 2, 0, "cpu")
+    with pytest.raises(ValueError, match="metadata batch"):
+        nccl_weight_sync.send_weights([], spec, metadata_batch_size=size)
+
+
+@pytest.mark.parametrize("batch", [[], "wrong", [{}] * 65])
+def test_receiver_rejects_invalid_metadata_batch(batch):
+    comm = FakeCommunicator(1, [{"tensors": batch}], [])
+    spec = NcclReloadSpec("127.0.0.1", 29620, 2, 1, "cpu")
+    with pytest.raises(ValueError, match="metadata batch"):
+        list(nccl_weight_sync.receive_weights(spec, communicator=comm))
