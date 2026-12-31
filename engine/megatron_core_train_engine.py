@@ -47,6 +47,7 @@ class MegatronCoreTrainEngine:
         learning_rate: float = 1e-6,
         kl_coef: float = 0.001,
         clip_epsilon: float = 0.2,
+        grouped_forward_anchor: bool = False,
         micro_batch_size: int = 1,
         recompute_micro_batch_size: int = 1,
         train_tp_size: int = 1,
@@ -79,6 +80,11 @@ class MegatronCoreTrainEngine:
     ):
         if grpo_objective not in {"legacy", "decoupled"}:
             raise ValueError(f"Unknown grpo_objective: {grpo_objective}")
+        if type(grouped_forward_anchor) is not bool or (
+            grouped_forward_anchor and (grpo_objective != "decoupled" or kl_coef != 0.0)
+        ):
+            raise ValueError("Grouped forward anchors require decoupled GRPO without KL")
+        self.grouped_forward_anchor = grouped_forward_anchor
         self.grpo_objective = grpo_objective
         self.train_backend = "megatron_core"
         self.model_path = model_path
@@ -622,14 +628,15 @@ class MegatronCoreTrainEngine:
         sample_scale = self.get_data_parallel_world_size() / global_sample_count
         recompute_s = 0.
         local_stats = []
+        reuse = getattr(self, "grouped_forward_anchor", False)
+        if reuse:
+            self._set_train_mode(True)
         for group in groups:
-            started = time.monotonic()
-            self.recompute_logprobs(group)
-            anchored = time.monotonic()
-            recompute_s += anchored - started
-            if is_decoupled(self):
-                validate_anchor_rows(group, revision)
-            for micro_batch in self._iter_micro_batches(group):
+            if not reuse:
+                started = time.monotonic()
+                self.recompute_logprobs(group)
+                recompute_s += time.monotonic() - started
+            for micro_batch in self._group_batches(group, revision, reuse):
                 scale = len(micro_batch["trajectories"]) * sample_scale
                 local_stats.append(self._backward_core_micro_batch(micro_batch, scale))
 
@@ -1251,10 +1258,9 @@ class MegatronCoreTrainEngine:
         self._set_train_mode(True)
         local_stats = []
         sample_count = 0
+        reuse = normalized_by_global_batch and getattr(self, "grouped_forward_anchor", False)
         for group in groups:
-            if is_decoupled(self):
-                validate_anchor_rows(group, state_version)
-            for micro_batch in self._iter_micro_batches(group):
+            for micro_batch in self._group_batches(group, state_version, reuse):
                 count = len(micro_batch["trajectories"])
                 loss, stats = self._loss(micro_batch, self._forward(micro_batch))
                 scaled_loss = loss * (count / denominator)
@@ -1689,6 +1695,21 @@ class MegatronCoreTrainEngine:
             receipt["actual_donor_uri"] = str(actual_donor_uri)
         return receipt
 
+    def _group_batches(self, rows, revision, reuse):
+        if not reuse:
+            if is_decoupled(self):
+                validate_anchor_rows(rows, revision)
+            yield from self._iter_micro_batches(rows)
+            return
+        if any("anchor_optimizer_revision" in row for row in rows):
+            raise ValueError("Forward anchors cannot replace a supplied fixed anchor")
+        validate_behavior_rows(rows)
+        for start in range(0, len(rows), self.micro_batch_size):
+            if self.optimizer_revision != revision:
+                raise RuntimeError("Optimizer revision changed inside a grouped update")
+            batch = rows[start:start + self.micro_batch_size]
+            yield self._pad_micro_batch(batch, require_anchor=False, forward_anchor=True)
+
     def _iter_micro_batches(self, trajectories: list[dict[str, Any]]):
         for start in range(0, len(trajectories), self.micro_batch_size):
             rows = trajectories[start : start + self.micro_batch_size]
@@ -1702,7 +1723,7 @@ class MegatronCoreTrainEngine:
     def _pad_micro_batch(
         self,
         trajectories: list[dict[str, Any]],
-        *, require_anchor: bool = True,
+        *, require_anchor: bool = True, forward_anchor: bool = False,
     ) -> dict[str, Any]:
         device = self._device()
         max_length = max(int(item["input_ids"].shape[-1]) for item in trajectories)
@@ -1716,7 +1737,8 @@ class MegatronCoreTrainEngine:
         decoupled = is_decoupled(self)
         old_logprobs = (torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
                         if require_anchor else None)
-        behavior_logprobs = torch.zeros_like(old_logprobs) if require_anchor and decoupled else None
+        behavior_logprobs = (torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
+                              if decoupled and (require_anchor or forward_anchor) else None)
         loss_mask = torch.zeros((batch_size, max_length), dtype=torch.float32, device=device)
         rewards = torch.zeros(batch_size, dtype=torch.float32, device=device)
         advantages = torch.zeros_like(rewards)
@@ -1726,12 +1748,12 @@ class MegatronCoreTrainEngine:
             if require_anchor:
                 if decoupled:
                     _validate_probability(trajectory, "logprobs", contents=False)
-                    _validate_probability(trajectory, "behavior_logprobs", contents=False)
                 values = trajectory["logprobs"].detach()
                 old_logprobs[index, :values.shape[1]] = values[0].to(device)
-                if decoupled:
-                    values = trajectory["behavior_logprobs"].detach()
-                    behavior_logprobs[index, :values.shape[1]] = values[0].to(device)
+            if behavior_logprobs is not None:
+                _validate_probability(trajectory, "behavior_logprobs", contents=False)
+                values = trajectory["behavior_logprobs"].detach()
+                behavior_logprobs[index, :values.shape[1]] = values[0].to(device)
             loss_mask[index, :length] = trajectory["loss_mask"][0].to(device)
             rewards[index] = trajectory["rewards"].reshape(-1)[0].to(device)
             advantages[index] = trajectory.get(
@@ -1747,8 +1769,10 @@ class MegatronCoreTrainEngine:
         }
         if require_anchor:
             result["old_logprobs"] = old_logprobs
-            if decoupled:
-                result["behavior_logprobs"] = behavior_logprobs
+        if behavior_logprobs is not None:
+            result["behavior_logprobs"] = behavior_logprobs
+        if forward_anchor:
+            result["forward_anchor"] = True
         return result
 
     def _forward(self, micro_batch: dict[str, Any]) -> torch.Tensor:
@@ -1824,7 +1848,9 @@ class MegatronCoreTrainEngine:
         action_positions = loss_mask.nonzero(as_tuple=True)
         action_rows = action_positions[0]
         current = self._action_log_probs(logits, micro_batch["input_ids"], action_positions)
-        anchor = micro_batch["old_logprobs"].detach()[:, 1:][action_positions]
+        # Detach the denominator only. The numerator must still carry the policy gradient.
+        anchor = (current.detach() if micro_batch.get("forward_anchor")
+                  else micro_batch["old_logprobs"].detach()[:, 1:][action_positions])
         advantages = micro_batch["advantages"][action_rows]
         action_counts = loss_mask.sum(dim=-1).clamp_min(1.0)[action_rows]
         decoupled = is_decoupled(self)

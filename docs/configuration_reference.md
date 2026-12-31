@@ -41,6 +41,9 @@ phase names allow the same converter to compare baseline runs.
 
 ## Megatron-Core Options
 
+See [grouped forward anchors](grouped_forward_anchor.md) for the opt-in
+`megatron_grouped_forward_anchor` setting and its same-revision assumption.
+
 | Option | Meaning |
 | --- | --- |
 | `megatron_use_precision_aware_optimizer` | Keep optimizer-state precision aligned with mixed precision |
