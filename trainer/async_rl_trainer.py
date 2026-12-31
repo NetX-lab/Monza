@@ -926,6 +926,11 @@ class AsyncRLTrainer:
 
             self._trace_train_phase(step, "collect_batch_start")
             streamed = gradient_only_workers(self.config)
+            cross = getattr(self.train_engine, "_cross_round", None)
+            if cross:
+                if not streamed or not self._bounded_rollout_production or self.config.sync_interval != 1:
+                    raise RuntimeError("cross-round requires native streaming with per-step publication")
+                cross.begin(step)
             if streamed:
                 train_start = time.time()
                 stats, recompute_time, global_batch, rollout_time, advantage_time = (
@@ -1046,6 +1051,11 @@ class AsyncRLTrainer:
 
             profiled_sequences = None
             history_resource_config = None
+            if cross:
+                cross.before_post(global_batch, stats)
+                if int(stats["n_samples"]) != cross.info["effective"]:
+                    raise RuntimeError("merged statistics disagree with the applied batch")
+                self._trace_train_phase(step, "cross_ledger", **cross.info)
             if self.is_main_process:
                 if self.runtime_elastic_executor is not None:
                     self.runtime_elastic_executor.slack_detector.observe_step_timings(
@@ -1079,7 +1089,8 @@ class AsyncRLTrainer:
             elif publish_after_post:
                 overlap = streamed and step + 1 < self.config.total_steps and not self._evaluation_due(step)
                 if overlap:
-                    self._start_stream_publication(step)
+                    if not (cross and "drain_at" in cross.info):
+                        self._start_stream_publication(step)
                 else:
                     weight_sync_time, _ = self._periodic_weight_sync(step)
             stats["weight_sync_time"] = weight_sync_time
@@ -2506,7 +2517,9 @@ class AsyncRLTrainer:
             server.publish_update(update)
             if native_receive and (self._phase_tracer is not None or self._trace_train_phases):
                 _, total, counts = self.train_engine._elastic_batch_partition
-                self._trace_train_phase(update.step, "hybrid_gradients_merged",
+                cross = getattr(self.train_engine, "_cross_round", None)
+                phase = "hybrid_gradients_received" if cross and cross.pending else "hybrid_gradients_merged"
+                self._trace_train_phase(update.step, phase,
                                         replica_id=update.replica_id, sample_count=counts[update.replica_id],
                                         global_sample_count=total, state_version=update.state_version,
                                         membership_epoch=update.membership_epoch, **lane)
@@ -2739,7 +2752,8 @@ class AsyncRLTrainer:
         from RL_Framework.infra.elastic.in_step_training import finish_waterlevel_boundary
         from RL_Framework.infra.elastic.rollout_lending import devices, survivor_capacity
         last = step + 1 == self.config.total_steps
-        if (not last and getattr(self, "_waterlevel_layout", None) is None
+        if (not last and getattr(self, "_cross_planned", None) != step
+                and getattr(self, "_waterlevel_layout", None) is None
                 and getattr(self, "global_resource_planner", None) is not None):
             self._run_global_resource_planner(step, batch, stats)
         layout = None if last else getattr(self, "_waterlevel_layout", None)

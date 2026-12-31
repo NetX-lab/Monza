@@ -651,8 +651,11 @@ class MegatronCoreTrainEngine:
         from megatron.core.distributed import finalize_model_grads
 
         finalize_model_grads(self.model)
-        hybrid_stats = self._apply_elastic_inter_replica_gradients()
+        cross = getattr(self, "_cross_round", None)
+        hybrid_stats = cross.merge() if cross else self._apply_elastic_inter_replica_gradients()
         grad_norm = self._commit_optimizer_step()
+        if cross:
+            cross.info["committed_at"] = time.monotonic()
         merged = self._merge_stats(local_stats + (hybrid_stats or []))
         # Hybrid adds samples to this update, not additional Core norm observations.
         merged["n_updates"] = sum(float(item.get("n_updates", 1.0)) for item in local_stats)
@@ -1109,6 +1112,8 @@ class MegatronCoreTrainEngine:
         domain = self.elastic_gradient_domain
         if domain is None:
             raise RuntimeError("hybrid gradient arrived without an elastic domain")
+        if getattr(self, "_cross_round", None) and (not payload.normalized_by_global_batch or payload.transfer is None):
+            raise ValueError("cross-round requires streamed, globally normalized NCCL gradients")
         membership = domain.membership_state()
         epochs = membership["membership_epochs"]
         if payload.step != self._elastic_training_step:
